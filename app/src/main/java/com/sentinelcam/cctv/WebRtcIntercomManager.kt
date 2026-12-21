@@ -13,6 +13,9 @@ class WebRtcIntercomManager(
     private val supabaseUrl: String,
     private val supabaseKey: String,
     private val channelName: String = "intercom_front_gate",
+    private val useFrontCamera: Boolean = false,
+    private val onReleaseRecordingCamera: () -> Unit = {},
+    private val onRestoreRecordingCamera: () -> Unit = {},
     private val onStatus: (String) -> Unit
 ) {
     private val tag = "WebRtcIntercom"
@@ -22,10 +25,15 @@ class WebRtcIntercomManager(
         .build()
 
     private var ws: WebSocket? = null
+    private var eglBase: EglBase? = null
     private var factory: PeerConnectionFactory? = null
     private var peerConnection: PeerConnection? = null
-    private val audioManager: AudioManager =
-        context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private var videoCapturer: VideoCapturer? = null
+    private var surfaceTextureHelper: SurfaceTextureHelper? = null
+    private var localVideoSource: VideoSource? = null
+    private var localVideoTrack: VideoTrack? = null
+
+    private val audioManager: AudioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private var refCounter = 1
     private val topic = "realtime:$channelName"
 
@@ -38,27 +46,72 @@ class WebRtcIntercomManager(
         closePeer()
         ws?.close(1000, "Service stopped")
         ws = null
-        try {
-            factory?.dispose()
-        } catch (_: Exception) {}
+        try { factory?.dispose() } catch (_: Exception) {}
         factory = null
+        try { eglBase?.release() } catch (_: Exception) {}
+        eglBase = null
+        onRestoreRecordingCamera()
     }
 
     private fun initWebRtcFactory() {
+        val base = EglBase.create()
+        eglBase = base
+
         PeerConnectionFactory.initialize(
             PeerConnectionFactory.InitializationOptions.builder(context)
                 .createInitializationOptions()
         )
-        factory = PeerConnectionFactory.builder().createPeerConnectionFactory()
+        factory = PeerConnectionFactory.builder()
+            .setVideoEncoderFactory(DefaultVideoEncoderFactory(base.eglBaseContext, true, true))
+            .setVideoDecoderFactory(DefaultVideoDecoderFactory(base.eglBaseContext))
+            .createPeerConnectionFactory()
+    }
+
+    private fun attachLocalCameraTrack(pc: PeerConnection) {
+        releaseLocalCameraTrack()
+        val f = factory ?: return
+        val base = eglBase ?: return
+
+        val enumerator = Camera2Enumerator(context)
+        val deviceName = enumerator.deviceNames.firstOrNull { name ->
+            if (useFrontCamera) enumerator.isFrontFacing(name) else enumerator.isBackFacing(name)
+        } ?: enumerator.deviceNames.firstOrNull() ?: return
+
+        val capturer = enumerator.createCapturer(deviceName, null) ?: return
+        val helper = SurfaceTextureHelper.create("WebRtcCamThread", base.eglBaseContext)
+        val source = f.createVideoSource(capturer.isScreencast)
+
+        capturer.initialize(helper, context, source.capturerObserver)
+        capturer.startCapture(640, 480, 24)
+
+        val track = f.createVideoTrack("FABSTECH_VIDEO_0", source).apply {
+            setEnabled(true)
+        }
+        pc.addTrack(track, listOf("FABSTECH_STREAM"))
+
+        videoCapturer = capturer
+        surfaceTextureHelper = helper
+        localVideoSource = source
+        localVideoTrack = track
+    }
+
+    private fun releaseLocalCameraTrack() {
+        try { videoCapturer?.stopCapture() } catch (_: Exception) {}
+        try { videoCapturer?.dispose() } catch (_: Exception) {}
+        try { surfaceTextureHelper?.dispose() } catch (_: Exception) {}
+        try { localVideoSource?.dispose() } catch (_: Exception) {}
+        try { localVideoTrack?.dispose() } catch (_: Exception) {}
+        videoCapturer = null
+        surfaceTextureHelper = null
+        localVideoSource = null
+        localVideoTrack = null
     }
 
     private fun connectSupabaseRealtime() {
         val wsUrl = supabaseUrl
             .removeSuffix("/")
             .replace("https://", "wss://")
-            .replace("http://", "ws://") +
-            "/realtime/v1/websocket?apikey=$supabaseKey&vsn=1.0.0"
-
+            .replace("http://", "ws://") + "/realtime/v1/websocket?apikey=$supabaseKey&vsn=1.0.0"
         val req = Request.Builder().url(wsUrl).build()
         ws = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -136,7 +189,6 @@ class WebRtcIntercomManager(
         val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
         }
-
         return f.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
             override fun onIceCandidate(candidate: IceCandidate) {
                 sendBroadcast("ice", JSONObject().apply {
@@ -145,12 +197,10 @@ class WebRtcIntercomManager(
                     put("sdpMLineIndex", candidate.sdpMLineIndex)
                 })
             }
-
             override fun onAddTrack(receiver: RtpReceiver?, mediaStreams: Array<out MediaStream>?) {
                 enableLoudspeaker()
                 onStatus("Intercom LIVE • Speaking")
             }
-
             override fun onConnectionChange(newState: PeerConnection.PeerConnectionState?) {
                 if (newState == PeerConnection.PeerConnectionState.DISCONNECTED ||
                     newState == PeerConnection.PeerConnectionState.CLOSED ||
@@ -159,7 +209,6 @@ class WebRtcIntercomManager(
                     onStatus("Intercom ready (listening)")
                 }
             }
-
             override fun onSignalingChange(p0: PeerConnection.SignalingState?) {}
             override fun onIceConnectionChange(p0: PeerConnection.IceConnectionState?) {}
             override fun onIceConnectionReceivingChange(p0: Boolean) {}
@@ -178,13 +227,11 @@ class WebRtcIntercomManager(
                 val sdp = data.optString("sdp")
                 if (sdp.isEmpty()) return
                 enableLoudspeaker()
+                onReleaseRecordingCamera()
                 peerConnection = createPeerConnection()
                 val pc = peerConnection ?: return
-
-                pc.setRemoteDescription(
-                    SimpleSdpObserver(),
-                    SessionDescription(SessionDescription.Type.OFFER, sdp)
-                )
+                attachLocalCameraTrack(pc)
+                pc.setRemoteDescription(SimpleSdpObserver(), SessionDescription(SessionDescription.Type.OFFER, sdp))
                 val constraints = MediaConstraints().apply {
                     mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
                     mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "false"))
@@ -210,12 +257,14 @@ class WebRtcIntercomManager(
             }
             "hangup" -> {
                 closePeer()
+                onRestoreRecordingCamera()
                 onStatus("Intercom ready (listening)")
             }
         }
     }
 
     private fun closePeer() {
+        releaseLocalCameraTrack()
         try { peerConnection?.close() } catch (_: Exception) {}
         peerConnection = null
     }
