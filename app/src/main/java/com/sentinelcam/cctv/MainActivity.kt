@@ -6,22 +6,20 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
-import android.widget.Button
-import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
-import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
+    private lateinit var nodeText: TextView
     private lateinit var statusText: TextView
-    private lateinit var deviceIdInput: EditText
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -32,93 +30,107 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        window.statusBarColor = Color.parseColor("#070B12")
+        window.navigationBarColor = Color.parseColor("#070B12")
+
         val prefs = getSharedPreferences("sentinel_prefs_v2", Context.MODE_PRIVATE)
         val savedId = prefs.getString("device_id", CctvForegroundService.DEFAULT_DEVICE_ID)
             ?: CctvForegroundService.DEFAULT_DEVICE_ID
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(64, 96, 64, 64)
-            setBackgroundColor(Color.parseColor("#0F172A"))
-        }
-
-        val title = TextView(this).apply {
-            text = "FABSTECH CAM V2"
-            textSize = 24f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
+            setPadding(64, 64, 64, 64)
+            setBackgroundColor(Color.parseColor("#070B12"))
         }
 
-        val label = TextView(this).apply {
-            text = "Device ID"
-            textSize = 14f
-            setTextColor(Color.parseColor("#94A3B8"))
-            setPadding(0, 48, 0, 12)
-        }
-
-        deviceIdInput = EditText(this).apply {
-            setText(savedId)
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.parseColor("#64748B"))
-            setBackgroundColor(Color.parseColor("#1E293B"))
-            setPadding(32, 24, 32, 24)
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(56, 64, 56, 64)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0E131F"))
+                cornerRadius = 36f
+                setStroke(2, Color.parseColor("#1E293B"))
+            }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
         }
 
-        val startBtn = Button(this).apply {
-            text = "Save & Start Service"
-            setBackgroundColor(Color.parseColor("#06B6D4"))
+        val badge = TextView(this).apply {
+            text = "F."
+            textSize = 28f
+            setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = 40 }
-            setOnClickListener {
-                val clean = deviceIdInput.text.toString()
-                    .trim()
-                    .lowercase(Locale.ROOT)
-                    .replace(Regex("[^a-z0-9_-]"), "_")
-                    .ifEmpty { CctvForegroundService.DEFAULT_DEVICE_ID }
-                prefs.edit().putString("device_id", clean).apply()
-                deviceIdInput.setText(clean)
-                requestNeededPermissionsAndStart()
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0B101B"))
+                cornerRadius = 24f
+                setStroke(2, Color.parseColor("#E11D48"))
+            }
+            layoutParams = LinearLayout.LayoutParams(140, 140).apply {
+                bottomMargin = 32
             }
         }
 
-        val stopBtn = Button(this).apply {
-            text = "Stop Service"
-            setBackgroundColor(Color.parseColor("#334155"))
+        val title = TextView(this).apply {
+            text = "FABSTECH CAM"
+            textSize = 22f
+            setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = 20 }
-            setOnClickListener {
-                stopService(Intent(this@MainActivity, CctvForegroundService::class.java))
-                statusText.text = "Status: Stopped"
+            gravity = Gravity.CENTER
+        }
+
+        val subtitle = TextView(this).apply {
+            text = "SECURITY OPERATIONS"
+            textSize = 11f
+            setTextColor(Color.parseColor("#94A3B8"))
+            letterSpacing = 0.2f
+            gravity = Gravity.CENTER
+            setPadding(0, 6, 0, 40)
+        }
+
+        nodeText = TextView(this).apply {
+            text = "NODE: ${savedId.uppercase()}"
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#22D3EE"))
+            gravity = Gravity.CENTER
+            setPadding(24, 16, 24, 16)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0A0F1A"))
+                cornerRadius = 18f
+                setStroke(1, Color.parseColor("#1E293B"))
             }
         }
 
         statusText = TextView(this).apply {
-            text = "Status: Ready • Node: $savedId"
-            textSize = 14f
-            setTextColor(Color.parseColor("#38BDF8"))
+            text = "● Managed remotely via Web Console"
+            textSize = 13f
+            setTextColor(Color.parseColor("#10B981"))
             gravity = Gravity.CENTER
-            setPadding(0, 40, 0, 0)
+            setPadding(0, 32, 0, 0)
         }
 
-        root.addView(title)
-        root.addView(label)
-        root.addView(deviceIdInput)
-        root.addView(startBtn)
-        root.addView(stopBtn)
-        root.addView(statusText)
+        card.addView(badge)
+        card.addView(title)
+        card.addView(subtitle)
+        card.addView(nodeText)
+        card.addView(statusText)
+        root.addView(card)
         setContentView(root)
+
+        requestNeededPermissionsAndStart()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val prefs = getSharedPreferences("sentinel_prefs_v2", Context.MODE_PRIVATE)
+        val savedId = prefs.getString("device_id", CctvForegroundService.DEFAULT_DEVICE_ID)
+            ?: CctvForegroundService.DEFAULT_DEVICE_ID
+        nodeText.text = "NODE: ${savedId.uppercase()}"
     }
 
     private fun requestNeededPermissionsAndStart() {
@@ -148,7 +160,6 @@ class MainActivity : AppCompatActivity() {
         } else {
             startService(intent)
         }
-        val id = deviceIdInput.text.toString().ifBlank { CctvForegroundService.DEFAULT_DEVICE_ID }
-        statusText.text = "Status: Running • Node: $id"
+        statusText.text = "● Service Active • Remote Control Enabled"
     }
 }
