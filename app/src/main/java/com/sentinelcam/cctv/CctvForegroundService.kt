@@ -101,7 +101,7 @@ class CctvForegroundService : LifecycleService() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannels()
-        startForeground(NOTIF_ID, buildNotification("FabsTech V2 • ${getDeviceId()}"))
+        startForeground(NOTIF_ID, buildNotification("FabsTech V2 • ${getCamDeviceId()}"))
 
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "FabsTechCamV2::WakeLock")
@@ -110,7 +110,7 @@ class CctvForegroundService : LifecycleService() {
         isServiceRunning = true
         initCameraProvider()
         startRemoteCommandPoller()
-        restartIntercomForDevice(getDeviceId())
+        restartIntercomForDevice(getCamDeviceId())
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -145,7 +145,7 @@ class CctvForegroundService : LifecycleService() {
         return Pair(url.removeSuffix("/"), key)
     }
 
-    private fun getDeviceId(): String {
+    private fun getCamDeviceId(): String {
         val prefs = getSharedPreferences("sentinel_prefs_v2", Context.MODE_PRIVATE)
         return prefs.getString("device_id", DEFAULT_DEVICE_ID)
             ?.trim()
@@ -153,7 +153,7 @@ class CctvForegroundService : LifecycleService() {
             ?: DEFAULT_DEVICE_ID
     }
 
-    private fun setDeviceId(newId: String) {
+    private fun setCamDeviceId(newId: String) {
         val clean = newId.trim().lowercase(Locale.ROOT).replace(Regex("[^a-z0-9_-]"), "_")
         if (clean.isEmpty()) return
         val prefs = getSharedPreferences("sentinel_prefs_v2", Context.MODE_PRIVATE)
@@ -281,7 +281,7 @@ class CctvForegroundService : LifecycleService() {
         } catch (_: Exception) {}
     }
 
-    private fun patchSupabase(payload: JSONObject, targetId: String = getDeviceId()) {
+    private fun patchSupabase(payload: JSONObject, targetId: String = getCamDeviceId()) {
         try {
             val (sbUrl, sbKey) = getSbConfig()
             val req = Request.Builder()
@@ -307,7 +307,7 @@ class CctvForegroundService : LifecycleService() {
                     bindCamera()
                 } else {
                     releaseCamera()
-                    updateNotification("Standby • ${getDeviceId()}")
+                    updateNotification("Standby • ${getCamDeviceId()}")
                 }
             } catch (e: Exception) {
                 Log.e("FabsTechCamV2", "Camera provider failed", e)
@@ -331,7 +331,7 @@ class CctvForegroundService : LifecycleService() {
         val provider = cameraProvider ?: return
         if (!remoteRecording) {
             releaseCamera()
-            updateNotification("Standby • ${getDeviceId()}")
+            updateNotification("Standby • ${getCamDeviceId()}")
             return
         }
 
@@ -380,7 +380,7 @@ class CctvForegroundService : LifecycleService() {
             var pollCount = 0
             while (isServiceRunning) {
                 try {
-                    val deviceId = getDeviceId()
+                    val deviceId = getCamDeviceId()
                     val (sbUrl, sbKey) = getSbConfig()
                     val req = Request.Builder()
                         .url("$sbUrl/rest/v1/device_commands_v2?id=eq.$deviceId&select=*")
@@ -427,7 +427,7 @@ class CctvForegroundService : LifecycleService() {
                                         stopAlarm()
                                     }
                                     if (newId != null && newId != deviceId) {
-                                        setDeviceId(newId)
+                                        setCamDeviceId(newId)
                                     }
                                 }
                             }
@@ -483,7 +483,7 @@ class CctvForegroundService : LifecycleService() {
                 if (!isCameraReady) bindCamera() else startRecordingIfNeeded()
             } else {
                 releaseCamera()
-                updateNotification("Standby • ${getDeviceId()}")
+                updateNotification("Standby • ${getCamDeviceId()}")
             }
             return
         }
@@ -509,7 +509,7 @@ class CctvForegroundService : LifecycleService() {
     private fun recordNextChunk() {
         if (!isServiceRunning || !remoteRecording || !isCameraReady || isSwitchingLens) return
         val capture = videoCapture ?: return
-        val deviceId = getDeviceId()
+        val deviceId = getCamDeviceId()
         val safeCam = deviceId.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9_-]"), "_")
         val stamp = SimpleDateFormat("yyyy-MM-dd'T'HH-mm-ss", Locale.US).format(Date())
         val fileName = "${safeCam}_${stamp}.mp4"
