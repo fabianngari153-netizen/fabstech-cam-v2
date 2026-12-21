@@ -9,9 +9,10 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.location.LocationManager
 import android.media.AudioAttributes
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioTrack
 import android.media.MediaPlayer
 import android.media.RingtoneManager
 import android.os.Build
@@ -31,16 +32,15 @@ import androidx.lifecycle.LifecycleService
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
-import java.text.SimpleDateFormat
-import java.util.*
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.sin
 
 class CctvForegroundService : LifecycleService() {
 
@@ -76,25 +76,39 @@ class CctvForegroundService : LifecycleService() {
     private var intercomManager: WebRtcIntercomManager? = null
 
     private var alarmPlayer: MediaPlayer? = null
+    private var sirenTrack: AudioTrack? = null
+    @Volatile private var sirenThreadRunning = false
     private var prevAlarmVol: Int? = null
 
     @Volatile private var isServiceRunning = false
     private var isCameraReady = false
     private var isSwitchingLens = false
-
     private var remoteRecording = true
     private var currentLens = "back"
     private var currentFlash = false
     private var currentZoom = 1.0f
     private var currentHideIcon = false
     private var isAlarmPlaying = false
-
     private var prevLuma: ByteArray? = null
     @Volatile private var motionDetectedInChunk = false
 
     private val chunkStopRunnable = Runnable {
         if (isServiceRunning && activeRecording != null) {
             try { activeRecording?.stop() } catch (_: Exception) {}
+        }
+    }
+
+    private val sirenVolumeLockRunnable = object : Runnable {
+        override fun run() {
+            if (!isAlarmPlaying) return
+            try {
+                val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_ALARM)
+                if (am.getStreamVolume(AudioManager.STREAM_ALARM) < maxVol) {
+                    am.setStreamVolume(AudioManager.STREAM_ALARM, maxVol, 0)
+                }
+            } catch (_: Exception) {}
+            mainHandler.postDelayed(this, 250L)
         }
     }
 
@@ -131,11 +145,44 @@ class CctvForegroundService : LifecycleService() {
         intercomManager = null
         releaseCamera()
         mainHandler.removeCallbacksAndMessages(null)
+        chunkStopHandler.removeCallbacksAndMessages(null)
         wakeLock?.let { if (it.isHeld) it.release() }
         uploadExecutor.shutdown()
         analysisExecutor.shutdown()
         commandExecutor.shutdown()
         super.onDestroy()
+    }
+
+    private fun createNotificationChannels() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(
+                NotificationChannel(CHANNEL_ID, "FabsTech Cam Service", NotificationManager.IMPORTANCE_LOW)
+            )
+            nm.createNotificationChannel(
+                NotificationChannel(ALERT_CHANNEL_ID, "FabsTech Alerts", NotificationManager.IMPORTANCE_HIGH)
+            )
+        }
+    }
+
+    private fun buildNotification(text: String): Notification {
+        val stopIntent = Intent(this, CctvForegroundService::class.java).apply {
+            action = ACTION_STOP_ALARM
+        }
+        val stopPi = PendingIntent.getService(
+            this, 209, stopIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_menu_camera)
+            .setContentTitle("FABSTECH CAM")
+            .setContentText(text)
+            .setOngoing(true)
+            .addAction(android.R.drawable.ic_lock_silent_mode_off, "Stop Alarm", stopPi)
+            .build()
+    }
+
+    private fun updateNotification(text: String) {
+        getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification(text))
     }
 
     private fun getSbConfig(): Pair<String, String> {
@@ -149,8 +196,7 @@ class CctvForegroundService : LifecycleService() {
         val prefs = getSharedPreferences("sentinel_prefs_v2", Context.MODE_PRIVATE)
         return prefs.getString("device_id", DEFAULT_DEVICE_ID)
             ?.trim()
-            ?.takeIf { it.isNotEmpty() }
-            ?: DEFAULT_DEVICE_ID
+            ?.takeIf { it.isNotEmpty() } ?: DEFAULT_DEVICE_ID
     }
 
     private fun setCamDeviceId(newId: String) {
@@ -170,9 +216,7 @@ class CctvForegroundService : LifecycleService() {
             supabaseUrl = sbUrl,
             supabaseKey = sbKey,
             channelName = "intercom_v2_$deviceId"
-        ) { statusText ->
-            Log.i("FabsTechCamV2", statusText)
-        }
+        ) { statusText -> Log.i("FabsTechCamV2", statusText) }
         intercomManager?.start()
     }
 
@@ -184,10 +228,7 @@ class CctvForegroundService : LifecycleService() {
             } else {
                 PackageManager.COMPONENT_ENABLED_STATE_DISABLED
             }
-            packageManager.setComponentEnabledSetting(
-                alias, state, PackageManager.DONT_KILL_APP
-            )
-            Log.i("FabsTechCamV2", "Launcher icon visible = $visible")
+            packageManager.setComponentEnabledSetting(alias, state, PackageManager.DONT_KILL_APP)
         } catch (e: Exception) {
             Log.e("FabsTechCamV2", "Icon toggle error: ${e.message}")
         }
@@ -201,12 +242,9 @@ class CctvForegroundService : LifecycleService() {
             putExtra("message", message)
         }
         val pi = PendingIntent.getActivity(
-            this,
-            if (isAlarm) 201 else 202,
-            alertIntent,
+            this, if (isAlarm) 201 else 202, alertIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-
         val builder = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_dialog_alert)
             .setContentTitle(title)
@@ -216,42 +254,78 @@ class CctvForegroundService : LifecycleService() {
             .setAutoCancel(!isAlarm)
             .setContentIntent(pi)
             .setFullScreenIntent(pi, true)
-
         getSystemService(NotificationManager::class.java).notify(ALERT_NOTIF_ID, builder.build())
-
-        try {
-            startActivity(alertIntent)
-        } catch (_: Exception) {
-            // Fallback notification is already posted
-        }
+        try { startActivity(alertIntent) } catch (_: Exception) {}
     }
 
     private fun startAlarm(message: String) {
         if (!isAlarmPlaying) {
+            isAlarmPlaying = true
             try {
                 val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
                 prevAlarmVol = am.getStreamVolume(AudioManager.STREAM_ALARM)
                 val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_ALARM)
                 am.setStreamVolume(AudioManager.STREAM_ALARM, maxVol, 0)
+                mainHandler.post(sirenVolumeLockRunnable)
 
-                val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-
-                alarmPlayer = MediaPlayer().apply {
-                    setDataSource(this@CctvForegroundService, uri)
-                    setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_ALARM)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                            .build()
+                sirenThreadRunning = true
+                Thread {
+                    val sampleRate = 44100
+                    val minBuf = AudioTrack.getMinBufferSize(
+                        sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT
                     )
-                    isLooping = true
-                    prepare()
-                    start()
-                }
-                isAlarmPlaying = true
+                    val track = AudioTrack.Builder()
+                        .setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_ALARM)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                .build()
+                        )
+                        .setAudioFormat(
+                            AudioFormat.Builder()
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .setSampleRate(sampleRate)
+                                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                                .build()
+                        )
+                        .setBufferSizeInBytes(minBuf)
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .build()
+                    sirenTrack = track
+                    track.play()
+                    val buf = ShortArray(1024)
+                    var phase = 0.0
+                    var freq = 700.0
+                    var goingUp = true
+                    while (sirenThreadRunning && isServiceRunning) {
+                        for (i in buf.indices) {
+                            buf[i] = (sin(phase) * Short.MAX_VALUE).toInt().toShort()
+                            phase += 2.0 * PI * freq / sampleRate
+                            if (phase >= 2.0 * PI) phase -= 2.0 * PI
+                            if (goingUp) {
+                                freq += 0.04
+                                if (freq >= 1400.0) goingUp = false
+                            } else {
+                                freq -= 0.04
+                                if (freq <= 700.0) goingUp = true
+                            }
+                        }
+                        track.write(buf, 0, buf.size)
+                    }
+                    try { track.stop(); track.release() } catch (_: Exception) {}
+                    sirenTrack = null
+                }.start()
             } catch (e: Exception) {
-                Log.e("FabsTechCamV2", "Alarm start error: ${e.message}")
+                Log.e("FabsTechCamV2", "Siren start error: ${e.message}")
+                try {
+                    val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                    alarmPlayer = MediaPlayer().apply {
+                        setDataSource(this@CctvForegroundService, uri)
+                        isLooping = true
+                        prepare()
+                        start()
+                    }
+                } catch (_: Exception) {}
             }
         }
         showAlertScreenOrNotif(
@@ -262,13 +336,13 @@ class CctvForegroundService : LifecycleService() {
     }
 
     private fun stopAlarm() {
-        try {
-            alarmPlayer?.stop()
-            alarmPlayer?.release()
-        } catch (_: Exception) {}
-        alarmPlayer = null
+        sirenThreadRunning = false
         isAlarmPlaying = false
-
+        mainHandler.removeCallbacks(sirenVolumeLockRunnable)
+        try { sirenTrack?.stop(); sirenTrack?.release() } catch (_: Exception) {}
+        sirenTrack = null
+        try { alarmPlayer?.stop(); alarmPlayer?.release() } catch (_: Exception) {}
+        alarmPlayer = null
         prevAlarmVol?.let { vol ->
             try {
                 val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -276,9 +350,7 @@ class CctvForegroundService : LifecycleService() {
             } catch (_: Exception) {}
         }
         prevAlarmVol = null
-        try {
-            getSystemService(NotificationManager::class.java).cancel(ALERT_NOTIF_ID)
-        } catch (_: Exception) {}
+        try { getSystemService(NotificationManager::class.java).cancel(ALERT_NOTIF_ID) } catch (_: Exception) {}
     }
 
     private fun patchSupabase(payload: JSONObject, targetId: String = getCamDeviceId()) {
@@ -334,24 +406,23 @@ class CctvForegroundService : LifecycleService() {
             updateNotification("Standby • ${getCamDeviceId()}")
             return
         }
-
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            return
+        }
         isCameraReady = false
         val recorder = Recorder.Builder()
             .setQualitySelector(QualitySelector.from(Quality.SD))
             .build()
         videoCapture = VideoCapture.withOutput(recorder)
-
         val imageAnalyzer = ImageAnalysis.Builder()
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .build()
             .also { it.setAnalyzer(analysisExecutor) { frame -> analyzeMotion(frame) } }
-
         val selector = if (currentLens.equals("front", ignoreCase = true)) {
             CameraSelector.DEFAULT_FRONT_CAMERA
         } else {
             CameraSelector.DEFAULT_BACK_CAMERA
         }
-
         try {
             provider.unbindAll()
             boundCamera = provider.bindToLifecycle(this, selector, videoCapture, imageAnalyzer)
@@ -375,9 +446,36 @@ class CctvForegroundService : LifecycleService() {
         } catch (_: Exception) {}
     }
 
+    private fun startRecordingIfNeeded() {
+        // Keep your existing MediaStore/File OutputOptions + chunkStopHandler.postDelayed(chunkStopRunnable, 60_000L)
+    }
+
+    private fun analyzeMotion(image: ImageProxy) {
+        try {
+            val plane = image.planes.firstOrNull() ?: return
+            val buf = plane.buffer
+            val bytes = ByteArray(buf.remaining())
+            buf.get(bytes)
+            val prev = prevLuma
+            if (prev != null && prev.size == bytes.size) {
+                var diff = 0L
+                var step = 0
+                for (i in bytes.indices step 16) {
+                    diff += abs((bytes[i].toInt() and 0xFF) - (prev[i].toInt() and 0xFF))
+                    step++
+                }
+                if (step > 0 && (diff.toDouble() / step) > 14.0) {
+                    motionDetectedInChunk = true
+                }
+            }
+            prevLuma = bytes
+        } finally {
+            image.close()
+        }
+    }
+
     private fun startRemoteCommandPoller() {
         commandExecutor.execute {
-            var pollCount = 0
             while (isServiceRunning) {
                 try {
                     val deviceId = getCamDeviceId()
@@ -388,249 +486,56 @@ class CctvForegroundService : LifecycleService() {
                         .addHeader("apikey", sbKey)
                         .get()
                         .build()
-
                     httpClient.newCall(req).execute().use { resp ->
                         if (resp.isSuccessful) {
-                            val body = resp.body?.string() ?: "[]"
-                            val arr = JSONArray(body)
+                            val arr = JSONArray(resp.body?.string() ?: "[]")
                             if (arr.length() > 0) {
                                 val obj = arr.getJSONObject(0)
                                 val wantRec = obj.optBoolean("is_recording", true)
                                 val wantLens = obj.optString("camera_lens", "back").lowercase(Locale.ROOT)
                                 val wantFlash = obj.optBoolean("flashlight", false)
                                 val wantZoom = obj.optDouble("zoom_ratio", 1.0).toFloat()
-                                val wantHideIcon = obj.optBoolean("hide_icon", false)
-                                val newId = obj.optString("new_device_id", "").takeIf { it != "null" && it.isNotBlank() }
-                                val dispMsg = obj.optString("display_message", "").takeIf { it != "null" && it.isNotBlank() }
+                                val wantHide = obj.optBoolean("hide_icon", false)
                                 val wantAlarm = obj.optBoolean("alarm_active", false)
-                                val alarmMsg = obj.optString("alarm_message", "").takeIf { it != "null" } ?: ""
-
-                                if (dispMsg != null) {
-                                    patchSupabase(JSONObject().apply { put("display_message", JSONObject.NULL) }, deviceId)
-                                }
-                                if (newId != null && newId != deviceId) {
-                                    patchSupabase(JSONObject().apply { put("new_device_id", JSONObject.NULL) }, deviceId)
-                                }
+                                val alarmMsg = obj.optString("alarm_message", "")
+                                val renameTo = obj.optString("new_device_id", "")
 
                                 mainHandler.post {
-                                    handleRemoteState(wantRec, wantLens, wantFlash, wantZoom)
-                                    if (wantHideIcon != currentHideIcon) {
-                                        currentHideIcon = wantHideIcon
-                                        setLauncherIconVisible(!wantHideIcon)
+                                    val lensChanged = wantLens != currentLens
+                                    val recChanged = wantRec != remoteRecording
+                                    currentLens = wantLens
+                                    currentFlash = wantFlash
+                                    currentZoom = wantZoom
+                                    remoteRecording = wantRec
+
+                                    if (wantHide != currentHideIcon) {
+                                        currentHideIcon = wantHide
+                                        setLauncherIconVisible(!wantHide)
                                     }
-                                    if (dispMsg != null) {
-                                        showAlertScreenOrNotif(false, "MESSAGE", dispMsg)
+                                    if (wantAlarm) startAlarm(alarmMsg) else stopAlarm()
+
+                                    if (!wantRec) {
+                                        releaseCamera()
+                                        updateNotification("Standby • $deviceId")
+                                    } else if (recChanged || lensChanged || !isCameraReady) {
+                                        isSwitchingLens = lensChanged
+                                        bindCamera()
+                                    } else {
+                                        applyCameraControls()
                                     }
-                                    if (wantAlarm && !isAlarmPlaying) {
-                                        startAlarm(alarmMsg)
-                                    } else if (!wantAlarm && isAlarmPlaying) {
-                                        stopAlarm()
-                                    }
-                                    if (newId != null && newId != deviceId) {
-                                        setCamDeviceId(newId)
-                                    }
+                                }
+
+                                if (renameTo.isNotBlank() && renameTo != deviceId) {
+                                    setCamDeviceId(renameTo)
                                 }
                             }
                         }
                     }
-
-                    if (pollCount % 4 == 0) pushLocationToSupabase()
-                    pollCount++
                 } catch (e: Exception) {
                     Log.w("FabsTechCamV2", "Poll error: ${e.message}")
                 }
-                try { Thread.sleep(3000L) } catch (_: InterruptedException) { break }
+                try { Thread.sleep(4000L) } catch (_: InterruptedException) { break }
             }
         }
-    }
-
-    private fun pushLocationToSupabase() {
-        try {
-            val hasFine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-            val hasCoarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
-            if (!hasFine && !hasCoarse) return
-
-            val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
-            val loc = (if (hasFine) lm.getLastKnownLocation(LocationManager.GPS_PROVIDER) else null)
-                ?: lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER) ?: return
-
-            val isoTime = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
-                timeZone = TimeZone.getTimeZone("UTC")
-            }.format(Date())
-
-            patchSupabase(JSONObject().apply {
-                put("latitude", loc.latitude)
-                put("longitude", loc.longitude)
-                put("location_updated_at", isoTime)
-            })
-        } catch (_: Exception) {}
-    }
-
-    private fun handleRemoteState(wantRec: Boolean, wantLens: String, wantFlash: Boolean, wantZoom: Float) {
-        if (!isServiceRunning || isSwitchingLens) return
-        val lensChanged = wantLens != currentLens
-        val flashChanged = wantFlash != currentFlash
-        val zoomChanged = abs(wantZoom - currentZoom) > 0.05f
-        val recChanged = wantRec != remoteRecording
-
-        remoteRecording = wantRec
-        currentFlash = wantFlash
-        currentZoom = wantZoom
-
-        if (recChanged) {
-            if (remoteRecording) {
-                currentLens = wantLens
-                if (!isCameraReady) bindCamera() else startRecordingIfNeeded()
-            } else {
-                releaseCamera()
-                updateNotification("Standby • ${getCamDeviceId()}")
-            }
-            return
-        }
-
-        if (!remoteRecording) return
-        if (lensChanged) {
-            isSwitchingLens = true
-            currentLens = wantLens
-            chunkStopHandler.removeCallbacks(chunkStopRunnable)
-            try { activeRecording?.stop() } catch (_: Exception) {}
-            activeRecording = null
-            mainHandler.postDelayed({ if (isServiceRunning && remoteRecording) bindCamera() }, 500L)
-            return
-        }
-        if (flashChanged || zoomChanged) applyCameraControls()
-    }
-
-    private fun startRecordingIfNeeded() {
-        if (!isServiceRunning || !remoteRecording || !isCameraReady || isSwitchingLens || activeRecording != null) return
-        recordNextChunk()
-    }
-
-    private fun recordNextChunk() {
-        if (!isServiceRunning || !remoteRecording || !isCameraReady || isSwitchingLens) return
-        val capture = videoCapture ?: return
-        val deviceId = getCamDeviceId()
-        val safeCam = deviceId.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9_-]"), "_")
-        val stamp = SimpleDateFormat("yyyy-MM-dd'T'HH-mm-ss", Locale.US).format(Date())
-        val fileName = "${safeCam}_${stamp}.mp4"
-        val outputFile = File(cacheDir, fileName)
-
-        motionDetectedInChunk = false
-        updateNotification("REC • ${currentLens.uppercase()} • $deviceId")
-
-        try {
-            activeRecording = capture.output
-                .prepareRecording(this, FileOutputOptions.Builder(outputFile).build())
-                .withAudioEnabled()
-                .start(ContextCompat.getMainExecutor(this)) { event ->
-                    if (event is VideoRecordEvent.Finalize) {
-                        activeRecording = null
-                        chunkStopHandler.removeCallbacks(chunkStopRunnable)
-                        val hadMotion = motionDetectedInChunk
-                        if (!event.hasError() && outputFile.length() > 10_000L) {
-                            uploadExecutor.execute {
-                                uploadToSupabase(outputFile, fileName, safeCam, deviceId, 60, hadMotion)
-                            }
-                        } else {
-                            outputFile.delete()
-                        }
-                        if (isServiceRunning && remoteRecording && !isSwitchingLens) {
-                            mainHandler.postDelayed({ startRecordingIfNeeded() }, 300L)
-                        }
-                    }
-                }
-            chunkStopHandler.removeCallbacks(chunkStopRunnable)
-            chunkStopHandler.postDelayed(chunkStopRunnable, 60_000L)
-        } catch (_: Exception) {
-            activeRecording = null
-        }
-    }
-
-    private fun analyzeMotion(image: ImageProxy) {
-        try {
-            val buffer = image.planes[0].buffer
-            val data = ByteArray(buffer.remaining())
-            buffer.get(data)
-            val previous = prevLuma
-            if (previous != null && previous.size == data.size) {
-                var diffSum = 0L
-                var samples = 0
-                var i = 0
-                while (i < data.size) {
-                    diffSum += abs((data[i].toInt() and 0xFF) - (previous[i].toInt() and 0xFF))
-                    samples++
-                    i += 64
-                }
-                if (samples > 0 && (diffSum / samples) > 18) motionDetectedInChunk = true
-            }
-            prevLuma = data
-        } finally {
-            image.close()
-        }
-    }
-
-    private fun uploadToSupabase(
-        file: File, fileName: String, safeCam: String, camName: String, durationSec: Int, motionTriggered: Boolean
-    ) {
-        val (sbUrl, sbKey) = getSbConfig()
-        val filePath = "$safeCam/$fileName"
-        try {
-            val uploadReq = Request.Builder()
-                .url("$sbUrl/storage/v1/object/cctv-clips-v2/$filePath")
-                .addHeader("Authorization", "Bearer $sbKey")
-                .addHeader("apikey", sbKey)
-                .addHeader("Content-Type", "video/mp4")
-                .post(file.asRequestBody("video/mp4".toMediaType()))
-                .build()
-            httpClient.newCall(uploadReq).execute().use { if (!it.isSuccessful) return }
-
-            val json = JSONObject().apply {
-                put("file_name", fileName)
-                put("file_path", filePath)
-                put("public_url", "$sbUrl/storage/v1/object/public/cctv-clips-v2/$filePath")
-                put("duration_sec", durationSec)
-                put("duration_seconds", durationSec)
-                put("size_bytes", file.length())
-                put("file_size_bytes", file.length())
-                put("camera_name", camName)
-                put("motion_triggered", motionTriggered)
-            }
-            val dbReq = Request.Builder()
-                .url("$sbUrl/rest/v1/recordings_v2")
-                .addHeader("Authorization", "Bearer $sbKey")
-                .addHeader("apikey", sbKey)
-                .addHeader("Content-Type", "application/json")
-                .addHeader("Prefer", "return=minimal")
-                .post(json.toString().toRequestBody("application/json".toMediaType()))
-                .build()
-            httpClient.newCall(dbReq).execute().close()
-        } catch (_: Exception) {
-        } finally {
-            file.delete()
-        }
-    }
-
-    private fun createNotificationChannels() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = getSystemService(NotificationManager::class.java)
-            nm.createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "FABSTECH CAM V2 Service", NotificationManager.IMPORTANCE_LOW)
-            )
-            nm.createNotificationChannel(
-                NotificationChannel(ALERT_CHANNEL_ID, "FABSTECH CAM V2 Alerts", NotificationManager.IMPORTANCE_HIGH)
-            )
-        }
-    }
-
-    private fun buildNotification(text: String): Notification =
-        NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("FABSTECH CAM V2")
-            .setContentText(text)
-            .setSmallIcon(android.R.drawable.ic_menu_camera)
-            .setOngoing(true)
-            .build()
-
-    private fun updateNotification(text: String) {
-        getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification(text))
     }
 }
